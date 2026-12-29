@@ -1,116 +1,77 @@
-[![.NET 10][dotnet-shield]][dotnet-url]
-[![Windows][windows-shield]][windows-url]
-[![Report Bugs][bugs-shield]][bugs-url]
-[![GPL-3.0 License][license-shield]][license-url]
-
-<br />
 <div align="center">
-  <h1 align="center">Lowgi</h1>
 
-  <p align="center">
-    A small Windows tray app that shows the battery level of Logitech wireless devices.
-    <br />
-    <a href="https://github.com/BagerRyg/Lowgi/issues/new"><strong>Report a bug</strong></a>
-  </p>
+# Lowgi
+
+**Version 2.0.0 (Build: Dec. 2026)**
+
+A lightweight Windows tray app for monitoring Logitech wireless batteries and controlling supported mouse LEDs.
+
+[![Rust](https://img.shields.io/badge/Rust-2024-20252b?style=flat-square&logo=rust)](rust/)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0969da?style=flat-square)](https://github.com/BagerRyg/Lowgi/releases/tag/v2.0.0)
+[![GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-2da44e?style=flat-square)](LICENSE)
+
+**[Download Lowgi.exe](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.0/Lowgi.exe)** · [Release notes](https://github.com/BagerRyg/Lowgi/releases/tag/v2.0.0) · [Report a bug](https://github.com/BagerRyg/Lowgi/issues/new)
+
 </div>
 
-## About The Project
+## What's new in 2.0.0
 
-Lowgi is a lightweight Windows tray utility for Logitech Lightspeed and wireless devices. It keeps an eye on your device battery, shows the current level in the notification area, warns you when the battery is low, and can control supported mouse LEDs based on battery and charging state.
+Lowgi has been rewritten in **Rust** and optimized for a small memory footprint, responsive menus and reliable recovery when a device sleeps or disconnects. The app talks directly to Logitech HID++ devices through Windows HID. The tray, menus and dialogs use native Windows drawing APIs.
 
-The app can show either a numeric battery percentage tray icon or a small device/battery-style tray icon. The tray menu lets you pick devices, warning thresholds, update intervals, LED behavior, autostart, debug logging, and dark or light theme.
+| | What changed |
+| --- | --- |
+| Distribution | One 612 KiB Windows x64 executable. No .NET runtime, separate HID service or G HUB connection required. |
+| Idle resource use | The device worker sleeps between hardware events and scheduled checks. Lowgi releases its menu bitmap when the popup closes. |
+| Responsiveness | Device I/O runs off the UI thread. Lowgi skips unchanged tray updates and avoids resending an LED color it already applied. |
+| Recovery | Lowgi checks devices again after resume or a USB change, backs off when a device is asleep, and retries failed LED commands. |
+| Diagnostics | Battery and lighting failures, recoveries and unexpected exits leave local reports. The tray links directly to the diagnostics folder. |
 
-This project is a fork of [andyvorld/LGSTrayBattery](https://github.com/andyvorld/LGSTrayBattery) by `andyvorld`.
+On one PC with a **PRO 2 LIGHTSPEED**, Windows Task Manager showed a steady **1.8 MB of RAM** for the Rust build while idle. This is a single observation. Memory use varies with Windows, connected devices and whether a menu is open.
 
-> [!NOTE]
-> **Please note**
-> I have only been able to validate and test Lowgi with a single Logitech Lightspeed device. It should technically work with other Lightspeed/wireless enabled Logitech devices, but I would really like feedback from anyone testing it with a different device.
+## Install or upgrade
 
-## Features
+1. Download [Lowgi.exe for Windows x64](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.0/Lowgi.exe) and place it in the folder where you want to keep it.
+2. Quit any running copy from the tray. Click **Quit**, then **Confirm to Quit** within five seconds. The old and new builds share a single-instance lock.
+3. Start `Lowgi.exe`. Open the tray menu and check **Devices**. Lowgi automatically selects a single detected device on a fresh setup.
+4. To launch at sign-in, enable **Advanced → Autostart with Windows** in the new copy. Repeat this step if you move the executable. The startup entry is per user.
 
-* Numeric tray icon showing the current battery percentage.
-* Alternate tray icon with a tiny battery indicator.
-* Selectable low-battery warning thresholds.
-* Windows low-battery notifications.
-* Selectable update intervals.
-* Multiple mouse LED modes.
-* Automatic LED updates when battery or charging state changes.
-* Autostart with Windows through the current-user `HKCU` Run registry key.
-* Dark and light tray UI.
-* Defaults to the current Windows app theme on first start.
-* Single-instance protection so only one Lowgi process should run at once.
+On first launch, Lowgi imports the most recent 1.x settings if it finds them and saves them in `%LOCALAPPDATA%\Lowgi\settings.json`. Existing Rust settings take precedence. The original C# configuration stays intact. The optional G HUB WebSocket backend and `appsettings.toml` overrides from 1.x are no longer used.
 
-## Screenshots
+## Tray controls
 
-### Tray Menu
+<p>
+  <img src="Assets/menu-dark.png" width="270" alt="Lowgi dark tray menu with numeric display, warnings, LED settings and theme controls">
+  <img src="Assets/menu-light.png" width="644" alt="Light tray menu showing Advanced and the update interval choices">
+</p>
 
-![Lowgi tray menu preview](Assets/Tray_menu_preview.png)
+- **Devices** lets you select which devices appear in the tray. Use **Rediscover Devices** to scan again and reapply lighting.
+- **Display Numeric Icon** switches between the battery percentage and a device icon with a battery indicator. Hover over the icon for the device name and charge level.
+- **Warn about low battery** uses a threshold of 2%, 5%, 10%, 15% or 20%. The default is 10%. Warnings pause while charging or full.
+- **Advanced → Update interval** sets the polling interval to 1, 3, 5 or 10 minutes. The default is 5 minutes.
+- The **moon and sun** switch themes. In dark mode, Lowgi shows its own alerts above the taskbar for 12 seconds. Windows notification history does not retain these alerts.
 
-### Low Battery Notification
+### Mouse LED modes
 
-![Lowgi low battery notification](Assets/Notification_warning.png)
+| Mode | Behavior on supported devices |
+| --- | --- |
+| Dynamic (default) | Green when full, dim red at or below the threshold, dim white otherwise. |
+| Bright White | White at full brightness. |
+| Dim White | White at reduced brightness. |
+| Low Battery | Red when the low-battery warning condition is met, dim white otherwise. |
+| Always Off | Turns off supported LED zones. |
 
-## How It Works
+## Compatibility and troubleshooting
 
-Lowgi talks to Logitech devices through native HID++ messages. It discovers compatible devices, reads their battery percentage and power state, then updates the tray icon, warning logic, and LED state from that data.
+The Logitech **PRO 2 LIGHTSPEED** is the model tested with the Rust build. Other wireless Logitech devices may expose different battery or lighting features. A working battery reading does not guarantee LED support.
 
-The app does not need a local web server. It runs in the tray, polls at the selected update interval, and applies updates only when the relevant battery, charging, device, or setting state changes.
+If a reading is missing, wake the device and choose **Devices → Rediscover Devices**. If the problem persists, open **Advanced → Open diagnostics folder** and check `errors.log` and `events.log`. Enable debug logging briefly to capture successful readings and LED acknowledgments.
 
-Autostart uses:
+<img src="Assets/alert-dark.png" width="390" alt="Example of a themed alert when an LED update fails">
 
-```text
-HKCU\Software\Microsoft\Windows\CurrentVersion\Run
-```
+See the [troubleshooting and build guide](rust/README.md) for log locations and crash reports. The [contribution guidelines](CONTRIBUTING.md) explain what to include in a device report and how to test changes.
 
-That means the startup entry is per-user and does not require administrator rights.
+## Source and license
 
-## LED Modes
+The active project is in [`rust/`](rust/). Build it from the repository root with `.\rust\build.ps1`. The 1.x C# projects remain for reference. The Rust build reuses the original tray artwork.
 
-Lowgi supports several LED modes for devices that expose compatible Logitech LED controls:
-
-* **Dynamic**: The default mode. Green at 100% battery, red at 50% brightness below the selected warning threshold, and dim white otherwise.
-* **Bright White**: Keeps the LED white at full brightness.
-* **Dim White**: Keeps the LED white at reduced brightness.
-* **Low Battery**: Keeps the LED dim white normally, then changes it to red when the battery is at or below the selected warning threshold.
-* **Always Off**: Turns the LED off.
-
-Behind the scenes, Lowgi reads the latest battery percentage and charging status, maps that state to the selected LED mode, then sends the matching static RGB value to the device LED zones that support it.
-
-## Usage
-
-Start `Lowgi.exe` and use the tray icon menu to configure it.
-
-Common options:
-
-* Choose whether the tray icon is numeric or battery-style.
-* Pick the low-battery warning threshold.
-* Choose the battery update interval.
-* Select the mouse LED mode.
-* Enable or disable Windows autostart.
-* Switch between dark and light mode.
-
-## Bugs
-
-Please report bugs directly on GitHub:
-
-[https://github.com/BagerRyg/Lowgi/issues](https://github.com/BagerRyg/Lowgi/issues)
-
-If you are using a Logitech device that is not the one I have tested with, please include the exact model name and what works or does not work.
-
-## License
-
-Distributed under the GPL-3.0 license. See [LICENSE](LICENSE) for more information.
-
-## Acknowledgments
-
-* Forked from [andyvorld/LGSTrayBattery](https://github.com/andyvorld/LGSTrayBattery).
-* Built for [RygTech](https://rygtech.org).
-
-[dotnet-shield]: https://img.shields.io/badge/.NET-10-512BD4?style=for-the-badge&logo=dotnet&logoColor=white
-[dotnet-url]: https://dotnet.microsoft.com/
-[windows-shield]: https://img.shields.io/badge/Windows-Tray%20App-0078D4?style=for-the-badge&logo=windows&logoColor=white
-[windows-url]: https://www.microsoft.com/windows
-[bugs-shield]: https://img.shields.io/badge/Report-Bugs-red?style=for-the-badge&logo=github
-[bugs-url]: https://github.com/BagerRyg/Lowgi/issues
-[license-shield]: https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=for-the-badge
-[license-url]: LICENSE
+Lowgi began as a fork of [andyvorld/LGSTrayBattery](https://github.com/andyvorld/LGSTrayBattery). Built for [RygTech](https://rygtech.org) and distributed under the [GNU GPL v3](LICENSE).

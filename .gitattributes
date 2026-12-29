@@ -3,6 +3,14 @@
 ###############################################################################
 * text=auto
 
+# Lowgi 2.x builds from rust/. Keep the original .NET projects and their
+# publishing script available for reference without counting them as active code.
+LowgiCore/** -linguist-detectable
+LowgiHID/** -linguist-detectable
+LowgiPrimitives/** -linguist-detectable
+LowgiUI/** -linguist-detectable
+publish.py -linguist-detectable
+
 ###############################################################################
 # Set default behavior for command prompt diff.
 #

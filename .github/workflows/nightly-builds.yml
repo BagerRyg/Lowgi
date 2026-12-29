@@ -1,38 +1,27 @@
-name: Nightly Builds
+name: Build Lowgi for Windows x64
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
-
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
-    - name: Checkout
-      uses: actions/checkout@v3
-      with:
-        fetch-depth: 0
-
-    - uses: actions/setup-dotnet@v3
-      with:
-        dotnet-version: 8
-
-    - uses: actions/setup-python@v5 
-      with:
-        python-version: '3.11' 
-
-    - name: python .\publish.py
-      run: |
-        $commit_ts=git show --no-patch --format=%at
-        $commit_ds=(([System.DateTimeOffset]::FromUnixTimeSeconds($commit_ts)).DateTime).ToString("yyyyMMdd")
-        python .\publish.py --version-suffix="-nightly+$commit_ds"
-
-    - name: upload nightly build
-      env:
-        GH_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
-      run: |
-        $commit_ts=git show --no-patch --format=%at
-        $commit_ds=(([System.DateTimeOffset]::FromUnixTimeSeconds($commit_ts)).DateTime).ToString("yyyyMMdd")
-        gh release create -R "andyvorld/LGSTrayBattery-nightly" `
-          $commit_ds `
-          (get-item ./bin/Release/publish/*.zip)
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Test and build Lowgi
+        shell: pwsh
+        run: ./rust/build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Lowgi-windows-x64
+          path: rust/target/release/Lowgi.exe
+          if-no-files-found: error
