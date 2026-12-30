@@ -2,25 +2,31 @@
 
 # Lowgi
 
-**Version 2.0.0 (Build: Dec. 2026)**
+**Version 2.0.1 (Build: Dec. 2026)**
 
 A lightweight Windows tray app for monitoring Logitech wireless batteries and controlling supported mouse LEDs.
 
 [![Rust](https://img.shields.io/badge/Rust-2024-20252b?style=flat-square&logo=rust)](rust/)
-[![Windows x64](https://img.shields.io/badge/Windows-x64-0969da?style=flat-square)](https://github.com/BagerRyg/Lowgi/releases/tag/v2.0.0)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0969da?style=flat-square)](https://github.com/BagerRyg/Lowgi/releases/tag/v2.0.1)
 [![GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-2da44e?style=flat-square)](LICENSE)
 
-**[Download Lowgi.exe](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.0/Lowgi.exe)** · [Release notes](https://github.com/BagerRyg/Lowgi/releases/tag/v2.0.0) · [Report a bug](https://github.com/BagerRyg/Lowgi/issues/new)
+**[Download Lowgi.exe](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.1/Lowgi.exe)** · [Release notes](https://github.com/BagerRyg/Lowgi/releases/tag/v2.0.1) · [Report a bug](https://github.com/BagerRyg/Lowgi/issues/new)
 
 </div>
 
-## What's new in 2.0.0
+## What's new in 2.0.1
+
+- Lowgi waits up to two seconds for a battery reply and retries on the existing connection before scanning again.
+- The tray keeps the last known percentage visible during retries, even after a restart. Hover over the icon to see when the value is cached. Only fresh readings can change the LEDs or trigger low-battery warnings.
+- Lowgi warns once per outage after at least two failed retries and **10 minutes or your update interval, whichever is longer**, measured from the first missed reading. A successful reading resets the timer.
+
+## The Rust rewrite
 
 Lowgi has been rewritten in **Rust** and optimized for a small memory footprint, responsive menus and reliable recovery when a device sleeps or disconnects. The app talks directly to Logitech HID++ devices through Windows HID. The tray, menus and dialogs use native Windows drawing APIs.
 
 | | What changed |
 | --- | --- |
-| Distribution | One 612 KiB Windows x64 executable. No .NET runtime, separate HID service or G HUB connection required. |
+| Distribution | One 629 KiB Windows x64 executable. No .NET runtime, separate HID service or G HUB connection required. |
 | Idle resource use | The device worker sleeps between hardware events and scheduled checks. Lowgi releases its menu bitmap when the popup closes. |
 | Responsiveness | Device I/O runs off the UI thread. Lowgi skips unchanged tray updates and avoids resending an LED color it already applied. |
 | Recovery | Lowgi checks devices again after resume or a USB change, backs off when a device is asleep, and retries failed LED commands. |
@@ -30,7 +36,7 @@ On one PC with a **PRO 2 LIGHTSPEED**, Windows Task Manager showed a steady **1.
 
 ## Install or upgrade
 
-1. Download [Lowgi.exe for Windows x64](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.0/Lowgi.exe) and place it in the folder where you want to keep it.
+1. Download [Lowgi.exe for Windows x64](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.1/Lowgi.exe) and place it in the folder where you want to keep it.
 2. Quit any running copy from the tray. Click **Quit**, then **Confirm to Quit** within five seconds. The old and new builds share a single-instance lock.
 3. Start `Lowgi.exe`. Open the tray menu and check **Devices**. Lowgi automatically selects a single detected device on a fresh setup.
 4. To launch at sign-in, enable **Advanced → Autostart with Windows** in the new copy. Repeat this step if you move the executable. The startup entry is per user.
@@ -47,7 +53,7 @@ On first launch, Lowgi imports the most recent 1.x settings if it finds them and
 - **Devices** lets you select which devices appear in the tray. Use **Rediscover Devices** to scan again and reapply lighting.
 - **Display Numeric Icon** switches between the battery percentage and a device icon with a battery indicator. Hover over the icon for the device name and charge level.
 - **Warn about low battery** uses a threshold of 2%, 5%, 10%, 15% or 20%. The default is 10%. Warnings pause while charging or full.
-- **Advanced → Update interval** sets the polling interval to 1, 3, 5 or 10 minutes. The default is 5 minutes.
+- **Advanced → Update interval** sets the polling interval to 1, 3, 5, 10, 15, 30 or 60 minutes. The default is 5 minutes.
 - The **moon and sun** switch themes. In dark mode, Lowgi shows its own alerts above the taskbar for 12 seconds. Windows notification history does not retain these alerts.
 
 ### Mouse LED modes

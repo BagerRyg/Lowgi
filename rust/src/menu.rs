@@ -248,7 +248,8 @@ impl Panel {
                 rows.push(open("About Lowgi", About));
             }
             Page::Interval => {
-                for m in INTERVALS {
+                let custom = (!INTERVALS.contains(&s.minutes)).then_some(s.minutes);
+                for m in INTERVALS.into_iter().chain(custom) {
                     rows.push(Item::check(
                         format!("{m} min"),
                         Action::Interval(m),

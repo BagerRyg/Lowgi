@@ -7,7 +7,7 @@ use windows_sys::{
 };
 
 pub const THRESHOLDS: [u8; 5] = [2, 5, 10, 15, 20];
-pub const INTERVALS: [u8; 4] = [1, 3, 5, 10];
+pub const INTERVALS: [u8; 7] = [1, 3, 5, 10, 15, 30, 60];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +20,8 @@ pub struct Settings {
     pub light: bool,
     pub logging: bool,
     pub selected: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_percent: BTreeMap<String, u8>,
     pub auto_select: bool,
 }
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             light: system_light(),
             logging: false,
             selected: BTreeMap::new(),
+            last_percent: BTreeMap::new(),
             auto_select: true,
         }
     }
@@ -74,9 +77,11 @@ impl Settings {
         if !THRESHOLDS.contains(&self.threshold) {
             self.threshold = 10;
         }
-        if !INTERVALS.contains(&self.minutes) {
+        if self.minutes <= 10 && !INTERVALS.contains(&self.minutes) {
             self.minutes = 5;
         }
+        self.last_percent
+            .retain(|id, p| self.selected.contains_key(id) && *p <= 100);
         self
     }
     pub fn save(&self) -> io::Result<()> {
@@ -210,6 +215,13 @@ pub fn set_autostart(enable: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keep_custom_long_intervals_and_only_valid_cached_levels() {
+        let settings:Settings=serde_json::from_str(r#"{"minutes":22,"selected":{"a":"Mouse","b":"Keyboard"},"last_percent":{"a":99,"b":105,"old":32}}"#).unwrap();
+        let settings = settings.validated();
+        assert_eq!(settings.minutes, 22);
+        assert_eq!(settings.last_percent, BTreeMap::from([("a".into(), 99)]));
+    }
     #[test]
     fn import_config() {
         let xml = r#"<LowgiUI.Properties.Settings>

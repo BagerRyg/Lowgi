@@ -22,7 +22,11 @@ use windows_sys::Win32::{
 
 pub const UPDATED: u32 = WM_APP + 2;
 pub enum Update {
-    Devices(Vec<Info>),
+    Devices {
+        devices: Vec<Info>,
+        checked: Instant,
+        scanned: bool,
+    },
     LedFailure(String),
 }
 pub enum Command {
@@ -91,6 +95,26 @@ struct ReceiverState {
     devices: Vec<Device>,
 }
 
+// Missing one battery reply doesn't invalidate the feature index or HID handles.
+// Retry just the failed reads before falling back to full discovery.
+fn retry_delay(failures: usize, known_device: bool) -> (Duration, bool) {
+    if known_device && let Some(&seconds) = [1, 3, 6, 10].get(failures) {
+        return (Duration::from_secs(seconds), false);
+    }
+    let seconds = [2, 5, 10, 15, 30, 60, 120][failures.min(6)];
+    (Duration::from_secs(seconds), true)
+}
+
+#[test]
+fn retry_known_battery_before_rescanning() {
+    for (n, s) in [1, 3, 6, 10].into_iter().enumerate() {
+        assert_eq!(retry_delay(n, true), (Duration::from_secs(s), false));
+    }
+    assert!(retry_delay(4, true).1);
+    assert_eq!(retry_delay(0, false), (Duration::from_secs(2), true));
+    assert_eq!(retry_delay(100, false), (Duration::from_secs(120), true));
+}
+
 fn scan(settings: &Settings, stopping: &Arc<AtomicBool>) -> Vec<ReceiverState> {
     match hid::enumerate() {
         Ok(ports) => ports
@@ -124,6 +148,7 @@ fn monitor(
     let mut previous = None;
     let mut scan_at = Some(Instant::now());
     let mut poll_at = Instant::now();
+    let mut retry_at = None;
     let mut led_at = None;
     let mut retries = 0;
     let mut failures = 0;
@@ -183,11 +208,19 @@ fn monitor(
             poll_at = Instant::now();
             retries = 0;
         }
-        if Instant::now() >= poll_at {
+        let now = Instant::now();
+        if now >= poll_at || retry_at.is_some_and(|t| now >= t) {
+            let retry_only = now < poll_at;
+            retry_at = None;
             let mut failed = receivers.is_empty();
+            let mut failed_read = false;
             for entry in &mut receivers {
                 failed |= entry.devices.is_empty();
                 for device in &mut entry.devices {
+                    if retry_only && device.info.battery.is_some() {
+                        continue;
+                    }
+                    let started = Instant::now();
                     let result = device.poll(&mut entry.link);
                     if stopping.load(Ordering::Relaxed) {
                         return;
@@ -202,17 +235,24 @@ fn monitor(
                                 ));
                             }
                             settings.log(&format!(
-                                "Battery device={:?} slot={} {b:?}",
-                                d.name, device.slot
+                                "Battery device={:?} slot={} {b:?} reply_ms={}",
+                                d.name,
+                                device.slot,
+                                started.elapsed().as_millis()
                             ));
                         }
                         Err(e) => {
                             failed = true;
-                            battery_failures.insert(d.id.clone());
-                            diagnostics::error(&format!(
+                            failed_read |= !entry.link.broken;
+                            let message = format!(
                                 "Battery read failed device={:?} slot={} {e}",
                                 d.name, device.slot
-                            ));
+                            );
+                            if battery_failures.insert(d.id.clone()) {
+                                diagnostics::error(&message);
+                            } else {
+                                settings.log(&message);
+                            }
                         }
                     }
                 }
@@ -236,18 +276,30 @@ fn monitor(
                     }
                 }
             }
-            if previous.as_ref() != Some(&infos) {
+            // A repeated failure is evidence for an alert. Never infer one from a UI timer.
+            if previous.as_ref() != Some(&infos) || (missing && scanned) || failed_read {
                 previous = Some(infos.clone());
-                send(Update::Devices(infos));
+                send(Update::Devices {
+                    devices: infos,
+                    checked: Instant::now(),
+                    scanned,
+                });
             }
-            poll_at = Instant::now() + Duration::from_secs(u64::from(settings.minutes) * 60);
+            if !retry_only {
+                poll_at = Instant::now() + Duration::from_secs(u64::from(settings.minutes) * 60);
+            }
             if failed || missing {
-                // Retry briefly at startup, then back off for sleeping devices.
-                let seconds = [2, 5, 10, 30, 60, 120][failures.min(5)];
-                failures += 1;
+                let (delay, rescan) = retry_delay(failures, failed_read);
+                failures = (failures + 1).min(6);
                 if scan_at.is_none() {
-                    settings.log(&format!("Retrying discovery in {seconds} s"));
-                    scan_at = Some(Instant::now() + Duration::from_secs(seconds));
+                    let what = if rescan { "discovery" } else { "battery read" };
+                    settings.log(&format!("Retrying {what} in {} s", delay.as_secs()));
+                    let deadline = Instant::now() + delay;
+                    if rescan {
+                        scan_at = Some(deadline);
+                    } else {
+                        retry_at = Some(deadline);
+                    }
                 }
             } else {
                 failures = 0;
@@ -335,6 +387,7 @@ fn monitor(
         handles.extend(receivers.iter().flat_map(|r| r.link.port.events()));
         let deadline = scan_at
             .into_iter()
+            .chain(retry_at)
             .chain(led_at)
             .fold(poll_at, Instant::min);
         match hid::wait(&handles, deadline.saturating_duration_since(Instant::now())) {

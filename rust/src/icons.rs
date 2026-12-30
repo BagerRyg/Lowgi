@@ -33,7 +33,7 @@ macro_rules! layer {
 
 fn compose(pixels: &mut [u8], kind: u8, battery: Option<crate::protocol::Battery>, light: bool) {
     let indicator: &Layer = match battery {
-        None => layer!("Missing", light),
+        None => &[0; LEN],
         Some(b) if b.status == Status::Charging => layer!("Charging", light),
         Some(b) if b.percent < 10 => layer!("Indicator_10"),
         Some(b) if b.percent < 50 => layer!("Indicator_30"),
@@ -135,9 +135,10 @@ fn icon(device: Option<&Info>, settings: &Settings) -> HICON {
         }
         std::ptr::write_bytes(bits.cast::<u8>(), 0, LEN);
         if settings.numeric {
-            let text = b.map_or_else(
-                || if device.is_some() { "!" } else { "?" }.to_owned(),
-                |b| b.percent.to_string(),
+            let cached = device.and_then(|d| d.last_percent);
+            let text = b.map(|b| b.percent).or(cached).map_or_else(
+                || if device.is_some() { "–" } else { "?" }.to_owned(),
+                |percent| percent.to_string(),
             );
             let dc = CreateCompatibleDC(null_mut());
             let old = SelectObject(dc, dib);
@@ -147,7 +148,7 @@ fn icon(device: Option<&Info>, settings: &Settings) -> HICON {
             let color: [u8; 3] = match b {
                 Some(b) if b.status == Status::Charging => [101, 247, 34],
                 Some(b) if b.low(settings.threshold) => [11, 158, 245],
-                None if device.is_some() => [11, 158, 245],
+                None if device.is_some() => [145; 3],
                 _ if settings.light => [17; 3],
                 _ => [238; 3],
             };
@@ -165,7 +166,14 @@ fn icon(device: Option<&Info>, settings: &Settings) -> HICON {
             compose(
                 std::slice::from_raw_parts_mut(bits.cast::<u8>(), LEN),
                 device.map_or(3, |d| d.kind),
-                b,
+                b.or_else(|| {
+                    device?
+                        .last_percent
+                        .map(|percent| crate::protocol::Battery {
+                            percent,
+                            status: Status::Other,
+                        })
+                }),
                 settings.light,
             );
         }
@@ -194,7 +202,10 @@ pub fn label(d: &Info) -> String {
                 _ => "",
             }
         ),
-        None => format!("{}, battery unknown", d.name),
+        None => match d.last_percent {
+            Some(p) => format!("{}, last reading {p}% (retrying)", d.name),
+            None => format!("{}, checking battery…", d.name),
+        },
     }
 }
 fn copy_text(buf: &mut [u16], s: &str) {
@@ -272,6 +283,7 @@ mod tests {
                 for percent in [1, 28, 100] {
                     let d = Info {
                         id: "test".into(),
+                        last_percent: None,
                         name: "Mouse".into(),
                         kind: 3,
                         battery: Some(crate::protocol::Battery {

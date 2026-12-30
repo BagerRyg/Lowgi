@@ -13,11 +13,12 @@ use protocol::Info;
 use settings::Settings;
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     os::windows::io::{FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
@@ -39,7 +40,7 @@ use windows_sys::{
 use worker::{Command, Update, Worker};
 
 const RESCAN: usize = 1;
-const MISSING: usize = 2;
+const MIN_WARNING_MINUTES: u8 = 10;
 const RESTORE: usize = 3;
 const HEARTBEAT: usize = 4;
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -48,7 +49,6 @@ enum Event {
     Updated,
     Menu(Input),
     Rescan,
-    Missing,
     Restore,
     Heartbeat,
     Quit,
@@ -137,7 +137,6 @@ unsafe extern "system" fn window_proc(
             }
             match wparam {
                 RESCAN => Event::Rescan,
-                MISSING => Event::Missing,
                 RESTORE => Event::Restore,
                 menu::HOVER | menu::CONFIRM | menu::DISMISS => Event::Menu(Input::Timer(wparam)),
                 _ => return 0,
@@ -226,8 +225,55 @@ struct App {
     settings: Settings,
     devices: Vec<Info>,
     warned: HashSet<String>,
-    missing: HashSet<String>,
+    missing: HashMap<String, Outage>,
     icon_count: u32,
+}
+
+struct Outage {
+    since: Instant,
+    last_check: Instant,
+    failures: u32,
+    notified: bool,
+}
+
+impl Outage {
+    fn should_notify(&mut self, checked: Instant, minutes: u8, can_show: bool) -> bool {
+        let minimum = Duration::from_secs(60 * u64::from(minutes.max(MIN_WARNING_MINUTES)));
+        // A long suspend between polls must not count as multiple retries.
+        if self.notified
+            || !can_show
+            || self.last_check != checked
+            || self.failures < 3
+            || checked.saturating_duration_since(self.since) < minimum
+        {
+            return false;
+        }
+        self.notified = true;
+        true
+    }
+}
+
+fn track_readings(
+    devices: &[Info],
+    s: &Settings,
+    missing: &mut HashMap<String, Outage>,
+    checked: Instant,
+) {
+    missing.retain(|id, _| s.selected.contains_key(id));
+    for device in devices {
+        if device.battery.is_some() || !s.selected.contains_key(&device.id) {
+            missing.remove(&device.id);
+            continue;
+        }
+        let outage = missing.entry(device.id.clone()).or_insert(Outage {
+            since: checked,
+            last_check: checked,
+            failures: 0,
+            notified: false,
+        });
+        outage.last_check = checked;
+        outage.failures = outage.failures.saturating_add(1);
+    }
 }
 
 fn reconcile(devices: &mut Vec<Info>, settings: &mut Settings) {
@@ -237,14 +283,22 @@ fn reconcile(devices: &mut Vec<Info>, settings: &mut Settings) {
         settings.auto_select = false;
     }
     for (id, name) in &mut settings.selected {
-        if let Some(d) = devices.iter().find(|d| &d.id == id) {
+        if let Some(d) = devices.iter_mut().find(|d| &d.id == id) {
             name.clone_from(&d.name);
+            // Only use the cache for presentation, never for LED commands or low alerts.
+            if let Some(b) = d.battery {
+                settings.last_percent.insert(id.clone(), b.percent);
+                d.last_percent = None;
+            } else {
+                d.last_percent = settings.last_percent.get(id).copied();
+            }
         } else {
             devices.push(Info {
                 id: id.clone(),
                 name: name.clone(),
                 kind: 3,
                 battery: None,
+                last_percent: settings.last_percent.get(id).copied(),
             });
         }
     }
@@ -261,7 +315,7 @@ impl App {
             worker,
             devices: vec![],
             warned: HashSet::new(),
-            missing: HashSet::new(),
+            missing: HashMap::new(),
             icon_count: 0,
         };
         reconcile(&mut app.devices, &mut app.settings);
@@ -272,7 +326,6 @@ impl App {
         let s = &self.settings;
         let mut count = 0;
         let mut ok = true;
-        let mut missing = HashSet::new();
         self.warned
             .retain(|id| s.warnings && s.selected.contains_key(id));
         for key in s.selected.keys() {
@@ -293,14 +346,8 @@ impl App {
                 } else {
                     self.warned.remove(key);
                 }
-            } else {
-                missing.insert(key.clone());
             }
         }
-        if !missing.is_subset(&self.missing) {
-            later(self.hwnd, MISSING, 20_000);
-        }
-        self.missing = missing;
         if count == 0 {
             count = 1;
             ok &= icons::update(self.hwnd, count, None, s);
@@ -329,8 +376,18 @@ impl App {
             Action::Device(id, name) => {
                 s.auto_select = false;
                 if s.selected.remove(&id).is_none() {
+                    if let Some(b) = self
+                        .devices
+                        .iter()
+                        .find(|d| d.id == id)
+                        .and_then(|d| d.battery)
+                    {
+                        s.last_percent.insert(id.clone(), b.percent);
+                    }
                     s.selected.insert(id, name);
                 } else {
+                    self.missing.remove(&id);
+                    s.last_percent.remove(&id);
                     self.devices.retain(|d| d.id != id || d.battery.is_some());
                 }
             }
@@ -361,7 +418,6 @@ impl App {
             }
             Action::Rescan => {
                 self.worker.send(Command::Rescan);
-                later(self.hwnd, MISSING, 20_000);
                 return true;
             }
             Action::Quit => return false,
@@ -374,9 +430,14 @@ impl App {
     fn handle(&mut self, e: Event) -> bool {
         match e {
             Event::Updated => {
+                let mut last_check = None;
                 while let Ok(update) = self.worker.updates.try_recv() {
-                    let mut devices = match update {
-                        Update::Devices(devices) => devices,
+                    let (mut devices, checked, scanned) = match update {
+                        Update::Devices {
+                            devices,
+                            checked,
+                            scanned,
+                        } => (devices, checked, scanned),
                         Update::LedFailure(id) => {
                             if let Some((i, (_, name))) = self
                                 .settings
@@ -397,31 +458,41 @@ impl App {
                         }
                     };
                     let old = self.settings.clone();
+                    let polled = devices.len();
                     reconcile(&mut devices, &mut self.settings);
+                    last_check = Some(checked);
+                    // Reconcile appends absent devices. Only a real scan checked those.
+                    let observed = if scanned {
+                        &devices[..]
+                    } else {
+                        &devices[..polled]
+                    };
+                    track_readings(observed, &self.settings, &mut self.missing, checked);
+                    if self.devices == devices && old == self.settings {
+                        continue;
+                    }
                     self.devices = devices;
-                    if old != self.settings {
+                    if old.selected != self.settings.selected
+                        || old.auto_select != self.settings.auto_select
+                    {
                         self.save();
+                    } else if old.last_percent != self.settings.last_percent
+                        && let Err(e) = self.settings.save()
+                    {
+                        diagnostics::error(&format!("Could not save battery cache: {e}"));
                     }
                     self.render();
+                }
+                // Only act on a fresh failure after processing any queued recovery.
+                if let Some(checked) = last_check
+                    && checked.elapsed() < Duration::from_secs(5)
+                {
+                    self.report_missing(checked);
                 }
             }
             Event::Rescan => self.worker.send(Command::Rescan),
             Event::Restore => self.render(),
             Event::Heartbeat => diagnostics::heartbeat(),
-            Event::Missing => {
-                for (i, key) in self.settings.selected.keys().enumerate() {
-                    if self.missing.contains(key) {
-                        self.alerts.push_back((
-                            i as u32 + 1,
-                            "Battery reading unavailable",
-                            format!(
-                                "Wake {} or use Devices → Rediscover devices. See Advanced → Open diagnostics folder.",
-                                self.settings.selected[key]
-                            ),
-                        ));
-                    }
-                }
-            }
             Event::Menu(input) => {
                 if let Some(action) =
                     self.popup
@@ -435,6 +506,49 @@ impl App {
         true
     }
 
+    fn can_show_alert(&self) -> bool {
+        if self.settings.light {
+            return true;
+        }
+        if self.popup.visible() {
+            return false;
+        }
+        let mut state = 0;
+        unsafe {
+            SHQueryUserNotificationState(&mut state) != 0 || state == QUNS_ACCEPTS_NOTIFICATIONS
+        }
+    }
+    fn report_missing(&mut self, checked: Instant) {
+        if self.missing.is_empty() || !self.alerts.is_empty() {
+            return;
+        }
+        let can_show = self.can_show_alert();
+        for (i, (key, name)) in self.settings.selected.iter().enumerate() {
+            let Some(outage) = self.missing.get_mut(key) else {
+                continue;
+            };
+            // Never queue an unavailable warning for delivery after the mouse wakes.
+            if outage.should_notify(checked, self.settings.minutes, can_show) {
+                let title = "Battery reading unavailable";
+                let elapsed = checked.duration_since(outage.since).as_secs() / 60;
+                let body = format!(
+                    "No battery reply from {name} for {elapsed} minutes. Wake it or use Devices → Rediscover Devices."
+                );
+                diagnostics::event(&format!(
+                    "Battery warning device={name:?} missing={}s failures={}",
+                    checked.duration_since(outage.since).as_secs(),
+                    outage.failures
+                ));
+                if self.settings.light {
+                    icons::warn(self.hwnd, i as u32 + 1, title, &body);
+                } else {
+                    self.popup
+                        .notice(self.hwnd, &self.settings, title, &body, true);
+                    break;
+                }
+            }
+        }
+    }
     fn show_alerts(&mut self) {
         if self.alerts.is_empty() {
             return;
@@ -444,11 +558,8 @@ impl App {
             for (id, title, body) in self.alerts.drain(..) {
                 icons::warn(self.hwnd, id, title, &body);
             }
-        } else if !self.popup.visible() {
-            let mut state = 0;
-            if unsafe { SHQueryUserNotificationState(&mut state) } == 0
-                && state != QUNS_ACCEPTS_NOTIFICATIONS
-            {
+        } else {
+            if !self.can_show_alert() {
                 // Retry on the next heartbeat, keeping the latest alerts while away.
                 self.alerts.drain(..self.alerts.len().saturating_sub(16));
                 return;
@@ -616,7 +727,7 @@ mod tests {
         {
             // No devices selected on the worker, so these checks cannot change lighting.
             let mut app = App::new(hwnd, settings.clone()).unwrap();
-            let Update::Devices(devices) = app
+            let Update::Devices { devices, .. } = app
                 .worker
                 .updates
                 .recv_timeout(Duration::from_secs(8))
@@ -652,6 +763,105 @@ mod tests {
     }
 
     #[test]
+    fn temporary_read_failures_recover_without_warnings() {
+        let start = Instant::now();
+        let mut s = Settings::default();
+        s.selected.insert("1".into(), "Mouse".into());
+        let mut missing = HashMap::new();
+        let mut previous = Vec::new();
+        reconcile(&mut previous, &mut s);
+        previous[0].battery = Some(protocol::Battery {
+            percent: 99,
+            status: protocol::Status::Discharging,
+        });
+        reconcile(&mut previous, &mut s);
+        assert_eq!(s.last_percent["1"], 99);
+        let mut s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        for seconds in [0, 2, 7, 18, 48, 108, 599] {
+            let checked = start + Duration::from_secs(seconds);
+            let mut devices = vec![];
+            reconcile(&mut devices, &mut s);
+            track_readings(&devices, &s, &mut missing, checked);
+            assert_eq!(devices[0].last_percent, Some(99));
+            assert!(devices[0].battery.is_none());
+            assert!(icons::label(&devices[0]).contains("retrying"));
+            assert!(
+                !missing
+                    .get_mut("1")
+                    .unwrap()
+                    .should_notify(checked, s.minutes, true)
+            );
+            previous = devices;
+        }
+        let mut recovered = previous.clone();
+        recovered[0].battery = Some(protocol::Battery {
+            percent: 98,
+            status: protocol::Status::Discharging,
+        });
+        reconcile(&mut recovered, &mut s);
+        track_readings(
+            &recovered,
+            &s,
+            &mut missing,
+            start + Duration::from_secs(600),
+        );
+        assert!(missing.is_empty());
+        assert_eq!(recovered[0].last_percent, None);
+        assert_eq!(s.last_percent["1"], 98);
+        assert_eq!(icons::label(&recovered[0]), "Mouse, 98%");
+    }
+
+    #[test]
+    fn persistent_failures_are_independent_and_only_warn_once() {
+        let start = Instant::now();
+        let mut s = Settings::default();
+        let mut missing = HashMap::new();
+        s.selected.insert("1".into(), "Mouse".into());
+        let mut devices = vec![];
+        reconcile(&mut devices, &mut s);
+        track_readings(&devices, &s, &mut missing, start);
+        track_readings(&devices, &s, &mut missing, start + Duration::from_secs(30));
+        s.selected.insert("2".into(), "Keyboard".into());
+        reconcile(&mut devices, &mut s);
+        let now = start + Duration::from_secs(600);
+        track_readings(&devices, &s, &mut missing, now);
+        assert!(
+            !missing
+                .get_mut("2")
+                .unwrap()
+                .should_notify(now, s.minutes, true)
+        );
+        let first = missing.get_mut("1").unwrap();
+        assert!(!first.should_notify(now, s.minutes, false));
+        assert!(first.should_notify(now, s.minutes, true));
+        assert!(!first.should_notify(now + Duration::from_secs(600), s.minutes, true));
+        s.selected.clear();
+        track_readings(&devices, &s, &mut missing, now);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn warning_waits_for_longer_intervals_and_multiple_retries() {
+        let start = Instant::now();
+        for minutes in [1u8, 5, 10, 15, 20, 30, 60, 255] {
+            let deadline = start + Duration::from_secs(60 * u64::from(minutes.max(10)));
+            let mut outage = Outage {
+                since: start,
+                last_check: deadline,
+                failures: 2,
+                notified: false,
+            };
+            assert!(!outage.should_notify(deadline, minutes, true));
+            outage.failures = 3;
+            outage.last_check = deadline - Duration::from_secs(1);
+            assert!(!outage.should_notify(deadline - Duration::from_secs(1), minutes, true));
+            assert!(!outage.should_notify(deadline, minutes, true));
+            outage.last_check = deadline;
+            assert!(outage.should_notify(deadline, minutes, true));
+        }
+    }
+
+    #[test]
     fn selection_survives_disconnect() {
         let mut s = Settings::default();
         let mut devices = vec![Info {
@@ -659,6 +869,7 @@ mod tests {
             name: "Mouse".into(),
             kind: 3,
             battery: None,
+            last_percent: None,
         }];
         reconcile(&mut devices, &mut s);
         assert!(s.selected.contains_key("1"));

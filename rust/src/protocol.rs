@@ -112,6 +112,8 @@ pub struct Info {
     pub name: String,
     pub kind: u8,
     pub battery: Option<Battery>,
+    // Display only. The worker and LED logic only consume fresh battery reports.
+    pub last_percent: Option<u8>,
 }
 
 pub struct Device {
@@ -233,6 +235,17 @@ impl Link {
         function: u8,
         params: &[u8],
     ) -> Result<Vec<u8>, String> {
+        self.exchange_wait(slot, index, function, params, 500)
+    }
+
+    fn exchange_wait(
+        &mut self,
+        slot: u8,
+        index: u8,
+        function: u8,
+        params: &[u8],
+        ms: u64,
+    ) -> Result<Vec<u8>, String> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err("shutting down".into());
         }
@@ -256,15 +269,18 @@ impl Link {
             self.broken = true;
             return Err(format!("{} HID write failed: {e}", command()));
         }
-        let ms = if index == 0 && function == 1 {
-            240
-        } else {
-            500
-        };
         let until = Instant::now() + Duration::from_millis(ms);
         while let Some(left) = until.checked_duration_since(Instant::now()) {
-            let Some(frame) = self.read(left).map_err(|e| format!("{} {e}", command()))? else {
-                break;
+            // A sleeping receiver can reply late. Keep the same request outstanding
+            // while checking for shutdown between bounded waits.
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err("shutting down".into());
+            }
+            let Some(frame) = self
+                .read(left.min(Duration::from_millis(500)))
+                .map_err(|e| format!("{} {e}", command()))?
+            else {
+                continue;
             };
             if let Some(result) = reply(&req, &frame) {
                 return result.map_err(|reason| format!("{} {reason}", command()));
@@ -281,8 +297,8 @@ impl Link {
     fn ping(&mut self, slot: u8) -> bool {
         self.nonce = self.nonce.wrapping_add(1);
         let token = self.nonce;
-        self.request(slot, 0, 1, &[0, 0, token])
-            .is_some_and(|r| r[2] == token)
+        self.exchange_wait(slot, 0, 1, &[0, 0, token], 1200)
+            .is_ok_and(|r| r[2] == token)
     }
     fn feature(&mut self, slot: u8, id: u16) -> Option<u8> {
         let index = self.request(slot, 0, 0, &id.to_be_bytes())?[0];
@@ -362,6 +378,7 @@ impl Link {
                 name,
                 kind,
                 battery: None,
+                last_percent: None,
             },
             battery_id,
             battery_index,
@@ -465,11 +482,12 @@ fn decode(feature: u16, data: &[u8]) -> Result<Battery, String> {
 impl Device {
     pub fn poll(&mut self, link: &mut Link) -> Result<Battery, String> {
         let result = link
-            .exchange(
+            .exchange_wait(
                 self.slot,
                 self.battery_index,
                 u8::from(self.battery_id == 0x1004),
                 &[],
+                2000,
             )
             .and_then(|data| decode(self.battery_id, &data))
             .map_err(|e| format!("feature=0x{:04X} {e}", self.battery_id));
@@ -583,6 +601,7 @@ mod tests {
         let mut d = Device {
             info: Info {
                 id: "test".into(),
+                last_percent: None,
                 name: "Mouse".into(),
                 kind: 3,
                 battery: None,

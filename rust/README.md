@@ -1,6 +1,6 @@
 # Lowgi for Windows x64
 
-**Version 2.0.0 (Build: Dec. 2026)** · [Download](https://github.com/BagerRyg/Lowgi/releases/download/v2.0.0/Lowgi.exe) · [Tray controls](../README.md#tray-controls) · [Contribution guidelines](../CONTRIBUTING.md)
+**Version 2.0.1 (Build: Dec. 2026)** · [Published releases](https://github.com/BagerRyg/Lowgi/releases) · [Tray controls](../README.md#tray-controls) · [Contribution guidelines](../CONTRIBUTING.md)
 
 ## Moving from 1.x
 
@@ -16,7 +16,8 @@ Lowgi uses one process. A worker owns the HID handles and waits for input, a set
 
 Lowgi communicates directly with compatible Logitech HID++ devices. It handles battery features `0x1000`, `0x1001` and `0x1004`, and lighting features `0x8070` and `0x8071`. The 1.x G HUB WebSocket backend and `appsettings.toml` overrides are outside the Rust build.
 
-- **Battery readings** are polled at the selected interval. Failed discovery starts with a two-second retry and backs off to two minutes. Lowgi also rescans after USB changes and resume. It logs failures immediately and queues a warning if a selected device is unavailable for 20 seconds.
+- **Battery readings** allow up to two seconds for a reply. Lowgi logs the first miss and retries on the existing connection after 1, 3, 6 and 10 seconds before falling back to discovery. USB changes and resume also trigger a scan. The tray keeps the last percentage for each selected device across restarts. Hover to check if a value is cached. Cached values never drive lighting or low-battery warnings.
+- **Unavailable readings** trigger one notice per outage only after a fresh failed check, at least two retries and at least 10 minutes since the first miss. Longer update intervals raise that minimum to the selected interval. A valid reading resets the warning. Update intervals include 1, 3, 5, 10, 15, 30 and 60 minutes.
 - **LED commands** are sent when the requested state changes or a device needs resynchronization. Lowgi can retry a failed write up to three times. On readable `0x8070` zones, it checks the effect and color. An acknowledgment alone cannot confirm the physical light changed.
 - **Alerts** use Lowgi's own 12-second popup in dark mode and Windows notifications in light mode. Dark alerts do not enter Windows notification history. Startup notices and errors use the app theme.
 
